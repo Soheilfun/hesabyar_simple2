@@ -5,14 +5,13 @@
 import { api, auth, store } from './data.js';
 import { $, confirmDialog, icon, toast } from './ui.js';
 import { debounce, esc, faNum } from './core.js';
-import { bulk, dashboard, expenses, products, settings } from './views.js';
+import { dashboard, expenses, settings } from './views.js';
 
-const VIEWS = { dashboard, expenses, products, bulk, settings };
+const VIEWS = { dashboard, expenses, settings };
 
 const NAV = [
   { key: 'dashboard', label: 'داشبورد', icon: 'dashboard' },
   { key: 'expenses', label: 'هزینه‌ها', icon: 'swap' },
-  { key: 'products', label: 'محصولات', icon: 'box' },
   { key: 'settings', label: 'تنظیمات', icon: 'settings' },
 ];
 
@@ -41,7 +40,7 @@ const ctx = {
 
 function renderNav() {
   const state = store.state;
-  const activeKey = ui.route === 'bulk' ? 'products' : ui.route;
+  const activeKey = ui.route;
 
   $('#nav').innerHTML = `<div class="nav-group">
     <div class="label">منو</div>
@@ -114,7 +113,7 @@ async function showApp({ skipSync = false } = {}) {
   $('#app').classList.remove('is-hidden');
   render();
   if (!skipSync) {
-    await store.sync({ full: !store.state.products.length && !store.state.txns.length });
+    await store.sync({ full: !store.state.txns.length });
     render();
   }
 }

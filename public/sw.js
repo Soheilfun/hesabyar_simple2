@@ -1,9 +1,9 @@
 /* Service worker — پوسته برنامه آفلاین کار می‌کند؛ API و دامنه‌های خارجی رهگیری نمی‌شوند. */
-const CACHE = 'hesabyar-simple-v1-1';
+const CACHE = 'hesabyar-simple-v1-2';
 const SHELL = [
   '/', '/index.html', '/assets/app.css', '/manifest.webmanifest',
   '/js/app.js', '/js/core.js', '/js/data.js', '/js/ui.js',
-  '/js/xlsx.js', '/js/views.js',
+  '/js/views.js',
 ];
 
 self.addEventListener('install', (event) => {

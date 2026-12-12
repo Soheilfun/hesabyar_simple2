@@ -16,7 +16,6 @@ const IDB_NAME = 'hesabyar_simple_v1';
 const IDB_STORE = 'kv';
 
 export const COLLECTIONS = {
-  product: 'products',
   txn: 'txns',
 };
 
@@ -24,14 +23,10 @@ export const DEFAULT_SETTINGS = {
   id: 'settings',
   shop: 'حساب‌یار ساده',
   owner: '',
-  phone: '',
-  address: '',
-  autoMargin: 20,
 };
 
 const emptyState = () => ({
   settings: { ...DEFAULT_SETTINGS },
-  products: [],
   txns: [],
 });
 

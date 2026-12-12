@@ -19,7 +19,7 @@ const MAX_OPS_PER_SYNC = 500;
 const MAX_CLOCK_AHEAD_MS = 60_000;
 const LOGIN_LIMIT = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const ALLOWED_TYPES = new Set(['settings', 'product', 'txn']);
+const ALLOWED_TYPES = new Set(['settings', 'txn']);
 
 const migratedDbs = new WeakSet();
 

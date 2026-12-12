@@ -3,15 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
-import {
-  dayExpense,
-  dayIncome,
-  lowStock,
-  monthExpense,
-  monthIncome,
-  stockValue,
-} from '../public/js/core.js';
-import { buildXlsx, parseXlsx } from '../public/js/xlsx.js';
+import { dayExpense, dayIncome, monthExpense, monthIncome } from '../public/js/core.js';
 import { onRequest } from '../src/api.js';
 
 function createD1Mock(sqlInit) {
@@ -58,15 +50,11 @@ const makeReq = (path, { method = 'GET', body, token, ip = '1.2.3.4' } = {}) =>
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
-test('core personal expense, income, and stock calculations work accurately', () => {
+test('core personal expense & income calculations work accurately', () => {
   const state = {
-    products: [
-      { id: 'p1', name: 'ماگ', sell: 200000, stock: 5, min: 2 },
-      { id: 'p2', name: 'دفتر', sell: 80000, stock: 1, min: 2 },
-    ],
     txns: [
       { id: 't1', date: '2026-08-05', type: 'هزینه', cat: 'خوراک و سوپرمارکت', amount: 150000 },
-      { id: 't2', date: '2026-08-05', type: 'درآمد', cat: 'فروش محصول', amount: 400000 },
+      { id: 't2', date: '2026-08-05', type: 'درآمد', cat: 'حقوق و دستمزد', amount: 400000 },
       { id: 't3', date: '2026-08-06', type: 'هزینه', cat: 'قبوض و اینترنت', amount: 90000 },
     ],
   };
@@ -75,23 +63,9 @@ test('core personal expense, income, and stock calculations work accurately', ()
   assert.equal(monthIncome(state, '1405-05'), 400000);
   assert.equal(dayExpense(state, '2026-08-05'), 150000);
   assert.equal(dayIncome(state, '2026-08-05'), 400000);
-  assert.equal(stockValue(state), 1080000);
-  assert.equal(lowStock(state).length, 1);
 });
 
-test('xlsx build & parse round-trip works', async () => {
-  const rows = [
-    ['نام محصول', 'قیمت فروش', 'موجودی'],
-    ['ماگ سرامیکی', 250000, 8],
-  ];
-  const parsed = await parseXlsx(buildXlsx(rows, 'محصولات'));
-  assert.deepEqual(parsed, [
-    ['نام محصول', 'قیمت فروش', 'موجودی'],
-    ['ماگ سرامیکی', '250000', '8'],
-  ]);
-});
-
-test('API sync works end-to-end and shop routes are disabled', async () => {
+test('API sync handles txn & settings and ignores removed types', async () => {
   const DB = createD1Mock(SCHEMA_SQL);
   const env = { DB, APP_PASSWORD: 'pass', AUTH_SECRET: 'secret-key-for-simple-version-123456' };
 
@@ -107,8 +81,8 @@ test('API sync works end-to-end and shop routes are disabled', async () => {
       body: {
         since: 0,
         ops: [
-          { id: 'p1', type: 'product', data: { id: 'p1', name: 'ماگ', sell: 200000, stock: 3 }, updatedAt: now },
           { id: 't1', type: 'txn', data: { id: 't1', type: 'هزینه', cat: 'خوراک و سوپرمارکت', amount: 50000, date: '2026-08-05' }, updatedAt: now },
+          { id: 'p1', type: 'product', data: { id: 'p1', name: 'ignored' }, updatedAt: now },
         ],
       },
     }),
@@ -116,16 +90,12 @@ test('API sync works end-to-end and shop routes are disabled', async () => {
   });
   assert.equal(syncRes.status, 200);
   const body = await syncRes.json();
-  assert.equal(body.applied, 2);
-  assert.equal(body.records.length, 2);
-
-  // مسیرهای فروشگاه حذف شده‌اند
-  const shopRes = await onRequest({ request: makeReq('shop/catalog', { token }), env });
-  assert.equal(shopRes.status, 404);
+  assert.equal(body.applied, 1);
+  assert.equal(body.records.length, 1);
 });
 
 test('API auto-initializes a completely empty D1 database without manual schema.sql', async () => {
-  const DB = createD1Mock(''); // دیتابیس کاملاً خالی
+  const DB = createD1Mock('');
   const env = { DB, APP_PASSWORD: 'pass', AUTH_SECRET: 'secret-key-for-simple-version-123456' };
 
   const loginRes = await onRequest({ request: makeReq('auth/login', { method: 'POST', body: { password: 'pass' } }), env });

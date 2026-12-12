@@ -207,13 +207,12 @@ export const EXPENSE_CATS = [
 ];
 
 export const INCOME_CATS = [
-  'فروش محصول',
   'حقوق و دستمزد',
   'پروژه و فریلنس',
+  'سود و سرمایه‌گذاری',
   'سایر درآمد',
 ];
 
-export const UNITS = ['عدد', 'بسته', 'متر', 'کیلوگرم', 'جفت', 'حلقه', 'لیتر'];
 export const PAY_METHODS = ['کارت بانکی', 'نقد', 'کارت به کارت', 'آنلاین'];
 
 /* ============================ محاسبات ساده ============================ */
@@ -224,6 +223,3 @@ export const monthExpense = (state, key) => sum(monthTxns(state, key).filter((t)
 export const dayTxns = (state, iso) => (state.txns || []).filter((t) => t.date === iso);
 export const dayIncome = (state, iso) => sum(dayTxns(state, iso).filter((t) => t.type === 'درآمد'), (t) => t.amount);
 export const dayExpense = (state, iso) => sum(dayTxns(state, iso).filter((t) => t.type === 'هزینه'), (t) => t.amount);
-
-export const stockValue = (state) => sum(state.products || [], (p) => num(p.stock) * num(p.sell));
-export const lowStock = (state) => (state.products || []).filter((p) => num(p.stock) <= num(p.min));
