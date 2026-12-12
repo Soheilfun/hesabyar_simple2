@@ -9,7 +9,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "hesabyar_simple"
-database_id = "8c762121-5cb1-46b2-be26-08cf8762662d"
+database_id = "c26ab095-c31d-4e96-86a2-e4853951b36e"
 
 [observability.logs]
 enabled = true
