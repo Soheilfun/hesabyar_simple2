@@ -1,0 +1,506 @@
+/**
+ * data.js — لایه داده نسخه ساده حساب‌یار: کلاینت API، کش آفلاین IndexedDB + localStorage و موتور همگام‌سازی.
+ */
+
+import { uid } from './core.js';
+
+const LS = {
+  token: 'hesabyar.simple.token',
+  cache: 'hesabyar.simple.cache.v1',
+  outbox: 'hesabyar.simple.outbox.v1',
+  cursor: 'hesabyar.simple.cursor.v1',
+  theme: 'hesabyar.simple.theme',
+};
+
+const IDB_NAME = 'hesabyar_simple_v1';
+const IDB_STORE = 'kv';
+
+export const COLLECTIONS = {
+  product: 'products',
+  txn: 'txns',
+};
+
+export const DEFAULT_SETTINGS = {
+  id: 'settings',
+  shop: 'حساب‌یار ساده',
+  owner: '',
+  phone: '',
+  address: '',
+  autoMargin: 20,
+};
+
+const emptyState = () => ({
+  settings: { ...DEFAULT_SETTINGS },
+  products: [],
+  txns: [],
+});
+
+const readJson = (key, fallback) => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch { return fallback; }
+};
+
+const writeJson = (key, value) => {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; }
+};
+
+/* ============================= IndexedDB ================================= */
+
+let idbPromise = null;
+function openIdb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch { resolve(null); }
+  });
+  return idbPromise;
+}
+
+async function idbGet(key) {
+  const db = await openIdb();
+  if (!db) return undefined;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(undefined);
+    } catch { resolve(undefined); }
+  });
+}
+
+async function idbPutMany(entries) {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const os = tx.objectStore(IDB_STORE);
+      for (const [k, v] of entries) os.put(v, k);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch { resolve(); }
+  });
+}
+
+async function idbClear() {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch { resolve(); }
+  });
+}
+
+/* ================================ API ==================================== */
+
+export class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const auth = {
+  get token() { return localStorage.getItem(LS.token) || ''; },
+  set token(value) {
+    if (value) localStorage.setItem(LS.token, value);
+    else localStorage.removeItem(LS.token);
+  },
+};
+
+async function request(path, { method = 'GET', body, timeout = 15000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const res = await fetch(`/api/${path}`, {
+      method,
+      signal: controller.signal,
+      headers: {
+        ...(body ? { 'content-type': 'application/json' } : {}),
+        ...(auth.token ? { authorization: `Bearer ${auth.token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = payload.error || {};
+      throw new ApiError(res.status, err.code || 'http_error', err.message || `خطای ${res.status}`);
+    }
+    return payload;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const api = {
+  login: (password) => request('auth/login', { method: 'POST', body: { password } }),
+  session: () => request('auth/session'),
+  pull: (since) => request(`state?since=${since || 0}`),
+  sync: (since, ops) => request('sync', { method: 'POST', body: { since: since || 0, ops } }),
+  exportAll: () => request('export'),
+  reset: () => request('reset', { method: 'POST', body: { confirm: 'DELETE' } }),
+};
+
+/* =============================== Store =================================== */
+
+const sameRecord = (a, b) => {
+  if (!a || !b) return false;
+  if (a.updatedAt === b.updatedAt && a.rev !== undefined && b.rev !== undefined && a.rev === b.rev) return true;
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+};
+
+class Store extends EventTarget {
+  constructor() {
+    super();
+    this.state = emptyState();
+    this.outbox = readJson(LS.outbox, []);
+    this.cursor = Number(localStorage.getItem(LS.cursor) || 0);
+    this.status = { online: typeof navigator === 'undefined' ? true : navigator.onLine, syncing: false, lastSync: 0, error: '', pending: this.outbox.length };
+    this._syncTimer = null;
+    this._batchDepth = 0;
+    this._batchDirty = false;
+    this._resyncRequested = false;
+    this._hydrateFromCache();
+    this.ready = Promise.race([
+      this._hydrateFromIdb(),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+  }
+
+  setStatus(patch) {
+    this.status = { ...this.status, ...patch, pending: this.outbox.length };
+    this.dispatchEvent(new CustomEvent('status', { detail: this.status }));
+  }
+
+  emitChange() {
+    this.dispatchEvent(new CustomEvent('change', { detail: this.state }));
+  }
+
+  _hydrateFromCache() {
+    const cached = readJson(LS.cache, null);
+    if (cached && cached.settings) {
+      this.state = { ...emptyState(), ...cached, settings: { ...DEFAULT_SETTINGS, ...cached.settings, id: 'settings' } };
+    }
+  }
+
+  async _hydrateFromIdb() {
+    try {
+      const [idbCache, idbOutbox, idbCursor] = await Promise.all([
+        idbGet('cache'), idbGet('outbox'), idbGet('cursor'),
+      ]);
+      const curCount = Object.values(COLLECTIONS).reduce((acc, k) => acc + (this.state[k]?.length || 0), 0);
+      const idbCount = idbCache
+        ? Object.values(COLLECTIONS).reduce((acc, k) => acc + (idbCache[k]?.length || 0), 0)
+        : 0;
+      if (idbCache && idbCache.settings && (curCount === 0 || idbCount > curCount)) {
+        this.state = { ...emptyState(), ...idbCache, settings: { ...DEFAULT_SETTINGS, ...idbCache.settings, id: 'settings' } };
+      }
+      if (Array.isArray(idbOutbox) && idbOutbox.length > this.outbox.length) {
+        this.outbox = idbOutbox;
+        this.setStatus({});
+      }
+      if (typeof idbCursor === 'number' && idbCursor > this.cursor) {
+        this.cursor = idbCursor;
+      }
+    } catch { /* بی‌اهمیت */ }
+  }
+
+  _persistCache() {
+    writeJson(LS.cache, this.state);
+    writeJson(LS.outbox, this.outbox);
+    try { localStorage.setItem(LS.cursor, String(this.cursor)); } catch { /* بی‌اهمیت */ }
+    void idbPutMany([['cache', this.state], ['outbox', this.outbox], ['cursor', this.cursor]]);
+  }
+
+  clearLocal() {
+    [LS.cache, LS.outbox, LS.cursor].forEach((k) => {
+      try { localStorage.removeItem(k); } catch { /* بی‌اهمیت */ }
+    });
+    void idbClear();
+    this.state = emptyState();
+    this.outbox = [];
+    this.cursor = 0;
+    this.setStatus({ lastSync: 0, error: '' });
+  }
+
+  put(type, record) {
+    const collection = COLLECTIONS[type];
+    const now = Date.now();
+    const { updatedAt: _drop, rev: _dropRev, ...clean } = record || {};
+    const id = type === 'settings' ? 'settings' : (clean.id || uid(type));
+
+    let payload;
+    let stored;
+    if (type === 'settings') {
+      const merged = { ...this.state.settings, ...clean, id: 'settings' };
+      this.state.settings = merged;
+      payload = merged;
+      stored = merged;
+    } else {
+      const list = this.state[collection];
+      const index = list.findIndex((x) => x.id === id);
+      const existing = index >= 0 ? list[index] : null;
+      const { updatedAt: _eu, rev: _er, ...existingClean } = existing || {};
+      payload = { ...existingClean, ...clean, id };
+      stored = { ...payload, updatedAt: now };
+      if (index >= 0) list[index] = stored;
+      else list.unshift(stored);
+    }
+
+    this._queue({ id, type, data: payload, updatedAt: now });
+    if (this._batchDepth > 0) this._batchDirty = true;
+    else this._afterMutation();
+    return stored;
+  }
+
+  remove(type, id) {
+    const collection = COLLECTIONS[type];
+    this.state[collection] = this.state[collection].filter((x) => x.id !== id);
+    this._queue({ id, type, deleted: true, updatedAt: Date.now() });
+    if (this._batchDepth > 0) this._batchDirty = true;
+    else this._afterMutation();
+  }
+
+  batch(fn) {
+    this._batchDepth += 1;
+    const handle = { put: (t, r) => this.put(t, r), remove: (t, id) => this.remove(t, id) };
+    try {
+      return fn(handle);
+    } finally {
+      this._batchDepth -= 1;
+      if (this._batchDepth === 0 && this._batchDirty) {
+        this._batchDirty = false;
+        this._afterMutation();
+      }
+    }
+  }
+
+  restoreBackup(raw) {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw.replace(/^\ufeff/, '')) : raw;
+    if (!parsed || typeof parsed !== 'object') throw new Error('ساختار فایل پشتیبان معتبر نیست.');
+
+    let count = 0;
+    this.batch((tx) => {
+      if (parsed.data && typeof parsed.data === 'object') {
+        for (const [type, items] of Object.entries(parsed.data)) {
+          if (!Array.isArray(items)) continue;
+          if (type === 'settings') {
+            if (items[0]) { tx.put('settings', items[0]); count += 1; }
+            continue;
+          }
+          if (!COLLECTIONS[type]) continue;
+          for (const item of items) {
+            if (item && typeof item === 'object') { tx.put(type, item); count += 1; }
+          }
+        }
+        return;
+      }
+
+      if (parsed.settings && typeof parsed.settings === 'object') {
+        tx.put('settings', parsed.settings);
+        count += 1;
+      }
+      for (const [type, col] of Object.entries(COLLECTIONS)) {
+        const items = parsed[col];
+        if (!Array.isArray(items)) continue;
+        for (const item of items) {
+          if (item && typeof item === 'object') { tx.put(type, item); count += 1; }
+        }
+      }
+    });
+
+    if (!count) throw new Error('هیچ رکورد قابل بازیابی در این فایل پیدا نشد.');
+    return count;
+  }
+
+  _queue(op) {
+    this.outbox = this.outbox.filter((o) => o.id !== op.id);
+    this.outbox.push(op);
+  }
+
+  _afterMutation() {
+    this._persistCache();
+    this.emitChange();
+    this.setStatus({});
+    this.scheduleSync(400);
+  }
+
+  _applyPendingOn(targetState) {
+    for (const op of this.outbox) {
+      if (op.type === 'settings') {
+        if (!op.deleted && op.data) targetState.settings = { ...DEFAULT_SETTINGS, ...op.data, id: 'settings' };
+        continue;
+      }
+      const col = COLLECTIONS[op.type];
+      if (!col) continue;
+      const list = targetState[col];
+      const idx = list.findIndex((x) => x.id === op.id);
+      if (op.deleted) {
+        if (idx >= 0) list.splice(idx, 1);
+      } else if (op.data) {
+        const next = { ...op.data, id: op.id, updatedAt: op.updatedAt };
+        if (idx >= 0) list[idx] = next;
+        else list.unshift(next);
+      }
+    }
+  }
+
+  _merge(records, { replace = false } = {}) {
+    if (replace) {
+      const fresh = emptyState();
+      for (const rec of records || []) {
+        if (rec.deleted) continue;
+        if (rec.type === 'settings') {
+          fresh.settings = { ...DEFAULT_SETTINGS, ...rec.data, id: 'settings' };
+          continue;
+        }
+        const col = COLLECTIONS[rec.type];
+        if (!col) continue;
+        fresh[col].push({ ...rec.data, id: rec.id, updatedAt: rec.updatedAt, rev: rec.rev });
+      }
+      this._applyPendingOn(fresh);
+      this.state = fresh;
+      return true;
+    }
+
+    if (!records?.length) return false;
+    let touched = false;
+
+    for (const rec of records) {
+      const pending = this.outbox.some((o) => o.id === rec.id);
+      if (rec.type === 'settings') {
+        if (!rec.deleted && !pending) {
+          const nextSettings = { ...DEFAULT_SETTINGS, ...rec.data, id: 'settings' };
+          if (!sameRecord(this.state.settings, nextSettings)) {
+            this.state.settings = nextSettings;
+            touched = true;
+          }
+        }
+        continue;
+      }
+      const collection = COLLECTIONS[rec.type];
+      if (!collection) continue;
+      const list = this.state[collection];
+      const index = list.findIndex((x) => x.id === rec.id);
+
+      if (rec.deleted) {
+        if (index >= 0 && !pending) { list.splice(index, 1); touched = true; }
+        continue;
+      }
+      if (pending) continue;
+      const incoming = { ...rec.data, id: rec.id, updatedAt: rec.updatedAt, rev: rec.rev };
+      if (index >= 0) {
+        if (!sameRecord(list[index], incoming)) { list[index] = incoming; touched = true; }
+      } else {
+        list.push(incoming);
+        touched = true;
+      }
+    }
+    return touched;
+  }
+
+  scheduleSync(delay = 1500) {
+    clearTimeout(this._syncTimer);
+    this._syncTimer = setTimeout(() => this.sync(), delay);
+  }
+
+  async sync({ full = false, replace = false } = {}) {
+    if (!auth.token) return;
+    if (this.status.syncing) { this._resyncRequested = true; return; }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.setStatus({ online: false });
+      return;
+    }
+
+    this.setStatus({ syncing: true, error: '' });
+    const sending = [...this.outbox];
+    try {
+      let since = full ? 0 : this.cursor;
+      let res;
+      let changed = false;
+
+      if (!sending.length) {
+        res = await api.pull(since);
+        changed = this._merge(res.records || [], { replace });
+      } else {
+        const CHUNK = 200;
+        let lastServerTime = since;
+        for (let i = 0; i < sending.length; i += CHUNK) {
+          const part = sending.slice(i, i + CHUNK);
+          const isFirst = i === 0;
+          res = await api.sync(isFirst ? since : lastServerTime, part);
+          const partKeys = new Set(part.map((o) => `${o.id}:${o.updatedAt}`));
+          this.outbox = this.outbox.filter((o) => !partKeys.has(`${o.id}:${o.updatedAt}`));
+          this._persistCache();
+          this.setStatus({ syncing: true });
+          if (this._merge(res.records || [], { replace: replace && isFirst })) changed = true;
+          lastServerTime = res.serverTime || lastServerTime;
+        }
+      }
+
+      this.cursor = Math.max(0, (res.serverTime || Date.now()) - 3000);
+      this._persistCache();
+      this.setStatus({ syncing: false, online: true, lastSync: Date.now(), error: '' });
+      if (changed || full) this.emitChange();
+    } catch (err) {
+      const offline = err.name === 'AbortError' || err.message === 'Failed to fetch';
+      this.setStatus({ syncing: false, online: !offline, error: offline ? '' : err.message || 'خطای همگام‌سازی' });
+      if (err instanceof ApiError && err.status === 401) {
+        this.dispatchEvent(new CustomEvent('unauthorized'));
+      }
+    } finally {
+      if (this._resyncRequested) {
+        this._resyncRequested = false;
+        this.scheduleSync(300);
+      }
+    }
+  }
+
+  async bootstrap() {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.setStatus({ online: false });
+      return false;
+    }
+    await this.sync({ full: true, replace: true });
+    return true;
+  }
+
+  startAutoSync() {
+    window.addEventListener('online', () => { this.setStatus({ online: true }); this.sync(); });
+    window.addEventListener('offline', () => this.setStatus({ online: false }));
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.sync();
+      this._scheduleTick(400);
+    });
+    window.addEventListener('focus', () => this.sync());
+    this._scheduleTick(1500);
+  }
+
+  _scheduleTick(delay = 7000) {
+    clearTimeout(this._pollTimer);
+    this._pollTimer = setTimeout(async () => {
+      await this.sync();
+      const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+      this._scheduleTick(visible ? 7000 : 30000);
+    }, delay);
+  }
+}
+
+export const store = new Store();

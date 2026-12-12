@@ -1,0 +1,16 @@
+name = "hesabyar-simple"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hesabyar_simple"
+database_id = "8c762121-5cb1-46b2-be26-08cf8762662d"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
